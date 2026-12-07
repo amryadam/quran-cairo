@@ -158,6 +158,32 @@
             color: #065f46;
         }
 
+        .volume-control {
+            margin: 18px auto 0;
+            max-width: 280px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            color: #4b5563;
+            font-size: 13px;
+            direction: ltr;
+        }
+
+        .volume-control input[type="range"] {
+            flex: 1;
+            accent-color: #667eea;
+            cursor: pointer;
+            height: 6px;
+        }
+
+        .volume-value {
+            min-width: 38px;
+            text-align: right;
+            font-variant-numeric: tabular-nums;
+            font-weight: 600;
+            color: #374151;
+        }
+
         .info {
             margin-top: 20px;
             color: #666;
@@ -279,6 +305,11 @@
 
         <div class="controls">
             <button id="playButton" onclick="togglePlay()">▶️ تشغيل</button>
+            <div class="volume-control">
+                <span id="volumeIcon" aria-hidden="true">🔉</span>
+                <input id="volumeSlider" type="range" min="0" max="100" step="1" value="50" aria-label="مستوى الصوت" oninput="setVolumePercent(this.value)">
+                <span id="volumeValue" class="volume-value">50%</span>
+            </div>
             <div>
                 <button id="levelerButton" class="leveler-toggle active" onclick="toggleLeveler()" aria-pressed="true">🎚️ تثبيت الصوت: مفعل</button>
             </div>
@@ -301,6 +332,9 @@
         const sourceLabel = document.getElementById('sourceLabel');
         const sourceText = document.getElementById('sourceText');
         const levelerButton = document.getElementById('levelerButton');
+        const volumeSlider = document.getElementById('volumeSlider');
+        const volumeValue = document.getElementById('volumeValue');
+        const volumeIcon = document.getElementById('volumeIcon');
 
         // ---- Audio Loudness Leveler (Gated AGC + Compressor + Limiter) --------
         // The official broadcast stream has wide loudness swings (~25+ dB between
@@ -313,6 +347,9 @@
         //   2. Gentle DynamicsCompressorNode: catches fast peaks before AGC reacts.
         //   3. Hard safety limiter: guarantees boosted audio never clips.
         const LEVELER_STORAGE_KEY = 'quran_leveler_enabled';
+        const VOLUME_STORAGE_KEY = 'quran_volume_pct';
+        const DEFAULT_VOLUME_PCT = 50; // -15 dB base attenuation for loud phone speakers
+        const VOLUME_RANGE_DB = 30;    // 100% = 0 dB, 50% = -15 dB, 1% ≈ -30 dB, 0% = mute
         const AGC_TARGET_DB = -22;   // pre-compressor RMS target (accounts for compressor makeup)
         const AGC_GATE_DB = -48;     // below this = pause/silence → freeze gain
         const AGC_DEADBAND_DB = 0.8; // ignore tiny fluctuations around target
@@ -331,6 +368,17 @@
             }
         })();
 
+        let volumePercent = (() => {
+            try {
+                const saved = localStorage.getItem(VOLUME_STORAGE_KEY);
+                if (saved === null) return DEFAULT_VOLUME_PCT;
+                const n = Number(saved);
+                return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : DEFAULT_VOLUME_PCT;
+            } catch (e) {
+                return DEFAULT_VOLUME_PCT;
+            }
+        })();
+
         let audioCtx = null;
         let audioGraphReady = false;
         let audioInitInFlight = false;
@@ -339,8 +387,51 @@
         let agcGain = null;
         let wetGain = null;
         let dryGain = null;
+        let masterGain = null;
         let agcInterval = null;
         let currentGainDb = 0;
+
+        function volumePercentToLinear(pct) {
+            if (pct <= 0) return 0;
+            const db = ((pct - 100) / 100) * VOLUME_RANGE_DB;
+            return Math.pow(10, db / 20);
+        }
+
+        function updateVolumeUI() {
+            if (volumeSlider) volumeSlider.value = String(volumePercent);
+            if (volumeValue) volumeValue.textContent = `${volumePercent}%`;
+            if (volumeIcon) {
+                volumeIcon.textContent = volumePercent === 0 ? '🔇' : (volumePercent < 40 ? '🔈' : (volumePercent < 75 ? '🔉' : '🔊'));
+            }
+        }
+
+        function applyMasterVolume(immediate) {
+            const linear = volumePercentToLinear(volumePercent);
+            if (audioGraphReady && audioCtx && masterGain) {
+                // Keep media element at full scale so AGC sees consistent input levels;
+                // apply user attenuation at the final masterGain stage (works on iOS too).
+                player.volume = 1;
+                const now = audioCtx.currentTime;
+                if (immediate) {
+                    masterGain.gain.setValueAtTime(linear, now);
+                } else {
+                    masterGain.gain.setTargetAtTime(linear, now, 0.03);
+                }
+            } else {
+                player.volume = linear;
+            }
+        }
+
+        function setVolumePercent(val) {
+            const n = Number(val);
+            volumePercent = Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : DEFAULT_VOLUME_PCT;
+            try { localStorage.setItem(VOLUME_STORAGE_KEY, String(volumePercent)); } catch (e) {}
+            updateVolumeUI();
+            applyMasterVolume(false);
+        }
+
+        updateVolumeUI();
+        applyMasterVolume(true);
 
         function updateLevelerButton() {
             if (!levelerButton) return;
@@ -439,25 +530,28 @@
 
                 wetGain = audioCtx.createGain();
                 dryGain = audioCtx.createGain();
+                masterGain = audioCtx.createGain();
 
                 outputAnalyser = audioCtx.createAnalyser();
                 outputAnalyser.fftSize = 2048;
 
-                // Source → inputAnalyser → [leveled path | dry bypass] → outputAnalyser → speakers
+                // Source → inputAnalyser → [leveled path | dry bypass] → masterGain → outputAnalyser → speakers
                 source.connect(inputAnalyser);
                 inputAnalyser.connect(agcGain);
                 agcGain.connect(compressor);
                 compressor.connect(limiter);
                 limiter.connect(wetGain);
-                wetGain.connect(outputAnalyser);
+                wetGain.connect(masterGain);
 
                 inputAnalyser.connect(dryGain);
-                dryGain.connect(outputAnalyser);
+                dryGain.connect(masterGain);
 
+                masterGain.connect(outputAnalyser);
                 outputAnalyser.connect(audioCtx.destination);
 
                 audioGraphReady = true;
                 applyLevelerRouting(true);
+                applyMasterVolume(true);
                 startAgcLoop();
             } catch (e) {
                 console.warn('Audio leveler unavailable, using raw audio:', e && e.message);
