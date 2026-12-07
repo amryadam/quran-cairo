@@ -128,6 +128,36 @@
             transform: translateY(0);
         }
 
+        .leveler-toggle {
+            margin-top: 14px;
+            background: transparent;
+            color: #4b5563;
+            border: 1px solid #d1d5db;
+            padding: 8px 18px;
+            border-radius: 999px;
+            font-size: 13px;
+            font-weight: 500;
+            box-shadow: none;
+        }
+
+        .leveler-toggle:hover {
+            background: #f3f4f6;
+            color: #111827;
+            transform: none;
+            box-shadow: none;
+        }
+
+        .leveler-toggle.active {
+            background: #ecfdf5;
+            color: #047857;
+            border-color: #a7f3d0;
+        }
+
+        .leveler-toggle.active:hover {
+            background: #d1fae5;
+            color: #065f46;
+        }
+
         .info {
             margin-top: 20px;
             color: #666;
@@ -249,6 +279,9 @@
 
         <div class="controls">
             <button id="playButton" onclick="togglePlay()">▶️ تشغيل</button>
+            <div>
+                <button id="levelerButton" class="leveler-toggle active" onclick="toggleLeveler()" aria-pressed="true">🎚️ تثبيت الصوت: مفعل</button>
+            </div>
         </div>
 
         <div class="info">
@@ -257,7 +290,7 @@
     </div>
 
     <!-- Single media element for both HLS (via hls.js) and progressive MP3. -->
-    <video id="player" playsinline webkit-playsinline preload="auto"></video>
+    <video id="player" crossorigin="anonymous" playsinline webkit-playsinline preload="auto"></video>
 
     <script>
         const player = document.getElementById('player');
@@ -267,6 +300,179 @@
         const startOverlay = document.getElementById('startOverlay');
         const sourceLabel = document.getElementById('sourceLabel');
         const sourceText = document.getElementById('sourceText');
+        const levelerButton = document.getElementById('levelerButton');
+
+        // ---- Audio Loudness Leveler (Gated AGC + Compressor + Limiter) --------
+        // The official broadcast stream has wide loudness swings (~25+ dB between
+        // quiet recitations and loud announcers/peaks). This Web Audio chain
+        // keeps perceived volume steady without boosting silence/hiss between
+        // verses:
+        //   1. Slow gated AGC (GainNode): freezes below GATE_DB so verse pauses
+        //      never pump background noise; turns down quickly on loud spikes,
+        //      lifts quietly on soft passages.
+        //   2. Gentle DynamicsCompressorNode: catches fast peaks before AGC reacts.
+        //   3. Hard safety limiter: guarantees boosted audio never clips.
+        const LEVELER_STORAGE_KEY = 'quran_leveler_enabled';
+        const AGC_TARGET_DB = -22;   // pre-compressor RMS target (accounts for compressor makeup)
+        const AGC_GATE_DB = -48;     // below this = pause/silence → freeze gain
+        const AGC_DEADBAND_DB = 0.8; // ignore tiny fluctuations around target
+        const AGC_MIN_GAIN_DB = -14; // max attenuation for loud segments
+        const AGC_MAX_GAIN_DB = 18;  // max boost for quiet recitations
+        const AGC_ATTACK_ALPHA = 0.30;  // faster turn-down (~0.28s)
+        const AGC_RELEASE_ALPHA = 0.08; // smooth turn-up (~1.2s)
+        const AGC_INTERVAL_MS = 100;
+
+        let levelerEnabled = (() => {
+            try {
+                const saved = localStorage.getItem(LEVELER_STORAGE_KEY);
+                return saved === null ? true : saved === '1';
+            } catch (e) {
+                return true;
+            }
+        })();
+
+        let audioCtx = null;
+        let audioGraphReady = false;
+        let audioInitInFlight = false;
+        let inputAnalyser = null;
+        let outputAnalyser = null;
+        let agcGain = null;
+        let wetGain = null;
+        let dryGain = null;
+        let agcInterval = null;
+        let currentGainDb = 0;
+
+        function updateLevelerButton() {
+            if (!levelerButton) return;
+            levelerButton.className = 'leveler-toggle' + (levelerEnabled ? ' active' : '');
+            levelerButton.setAttribute('aria-pressed', levelerEnabled ? 'true' : 'false');
+            levelerButton.textContent = levelerEnabled ? '🎚️ تثبيت الصوت: مفعل' : '🎚️ تثبيت الصوت: متوقف';
+        }
+        updateLevelerButton();
+
+        function applyLevelerRouting(immediate) {
+            if (!audioGraphReady || !audioCtx || !wetGain || !dryGain) return;
+            const now = audioCtx.currentTime;
+            const wetTarget = levelerEnabled ? 1 : 0;
+            const dryTarget = levelerEnabled ? 0 : 1;
+            if (immediate) {
+                wetGain.gain.setValueAtTime(wetTarget, now);
+                dryGain.gain.setValueAtTime(dryTarget, now);
+            } else {
+                wetGain.gain.setTargetAtTime(wetTarget, now, 0.04);
+                dryGain.gain.setTargetAtTime(dryTarget, now, 0.04);
+            }
+        }
+
+        function startAgcLoop() {
+            if (agcInterval) return;
+            const buf = new Float32Array(inputAnalyser.fftSize);
+            agcInterval = setInterval(() => {
+                if (!audioGraphReady || !audioCtx || audioCtx.state !== 'running') return;
+                if (!levelerEnabled || player.paused) return;
+
+                inputAnalyser.getFloatTimeDomainData(buf);
+                let sumSq = 0;
+                for (let i = 0; i < buf.length; i++) sumSq += buf[i] * buf[i];
+                const rms = Math.sqrt(sumSq / buf.length);
+                const rmsDb = rms > 1e-6 ? 20 * Math.log10(rms) : -120;
+
+                // Noise gate: freeze gain during pauses/silence so room tone never pumps.
+                if (rmsDb < AGC_GATE_DB) return;
+
+                const desiredDb = Math.max(
+                    AGC_MIN_GAIN_DB,
+                    Math.min(AGC_MAX_GAIN_DB, AGC_TARGET_DB - rmsDb)
+                );
+                const diff = desiredDb - currentGainDb;
+                if (Math.abs(diff) < AGC_DEADBAND_DB) return;
+
+                const alpha = diff < 0 ? AGC_ATTACK_ALPHA : AGC_RELEASE_ALPHA;
+                currentGainDb += diff * alpha;
+                const linear = Math.pow(10, currentGainDb / 20);
+                agcGain.gain.setTargetAtTime(linear, audioCtx.currentTime, 0.08);
+            }, AGC_INTERVAL_MS);
+        }
+
+        // Attach the Web Audio graph only once AudioContext is actually running,
+        // so player audio can never get trapped in a suspended context.
+        async function ensureAudioLeveler() {
+            if (audioGraphReady) {
+                if (audioCtx && audioCtx.state === 'suspended') {
+                    audioCtx.resume().catch(() => {});
+                }
+                return;
+            }
+            if (audioInitInFlight) return;
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (!AudioCtx) return;
+
+            audioInitInFlight = true;
+            try {
+                if (!audioCtx) audioCtx = new AudioCtx();
+                if (audioCtx.state === 'suspended') {
+                    await audioCtx.resume();
+                }
+                if (audioCtx.state !== 'running') return;
+
+                const source = audioCtx.createMediaElementSource(player);
+
+                inputAnalyser = audioCtx.createAnalyser();
+                inputAnalyser.fftSize = 2048;
+
+                agcGain = audioCtx.createGain();
+                agcGain.gain.value = 1;
+
+                const compressor = audioCtx.createDynamicsCompressor();
+                compressor.threshold.value = -22;
+                compressor.knee.value = 10;
+                compressor.ratio.value = 6;
+                compressor.attack.value = 0.005;
+                compressor.release.value = 0.2;
+
+                const limiter = audioCtx.createDynamicsCompressor();
+                limiter.threshold.value = -2;
+                limiter.knee.value = 0;
+                limiter.ratio.value = 20;
+                limiter.attack.value = 0.002;
+                limiter.release.value = 0.05;
+
+                wetGain = audioCtx.createGain();
+                dryGain = audioCtx.createGain();
+
+                outputAnalyser = audioCtx.createAnalyser();
+                outputAnalyser.fftSize = 2048;
+
+                // Source → inputAnalyser → [leveled path | dry bypass] → outputAnalyser → speakers
+                source.connect(inputAnalyser);
+                inputAnalyser.connect(agcGain);
+                agcGain.connect(compressor);
+                compressor.connect(limiter);
+                limiter.connect(wetGain);
+                wetGain.connect(outputAnalyser);
+
+                inputAnalyser.connect(dryGain);
+                dryGain.connect(outputAnalyser);
+
+                outputAnalyser.connect(audioCtx.destination);
+
+                audioGraphReady = true;
+                applyLevelerRouting(true);
+                startAgcLoop();
+            } catch (e) {
+                console.warn('Audio leveler unavailable, using raw audio:', e && e.message);
+            } finally {
+                audioInitInFlight = false;
+            }
+        }
+
+        function toggleLeveler() {
+            levelerEnabled = !levelerEnabled;
+            try { localStorage.setItem(LEVELER_STORAGE_KEY, levelerEnabled ? '1' : '0'); } catch (e) {}
+            updateLevelerButton();
+            ensureAudioLeveler();
+            applyLevelerRouting(false);
+        }
 
         // ---- Sources (in priority order) -------------------------------------
         // Official HLS first (authoritative .gov.eg), then radiojar as fallback.
@@ -587,6 +793,7 @@
 
         function togglePlay() {
             if (player.paused) {
+                ensureAudioLeveler();
                 backoff = 2000;
                 reconnect();
             } else {
@@ -611,6 +818,7 @@
         // prompt optimistically and start.
         function startRadio() {
             hideOverlay();
+            ensureAudioLeveler();
             beginPlayback();
         }
 
@@ -628,6 +836,7 @@
             updateSourceLabel(SOURCES[currentSourceIndex], true);
             backoff = 2000;
             markProgress();
+            ensureAudioLeveler();
             if (attemptPending) resolveAttempt(true);
         });
 
@@ -681,6 +890,8 @@
             if (attemptTimeout) clearTimeout(attemptTimeout);
             if (watchdog) clearInterval(watchdog);
             if (canvasDrawInterval) clearInterval(canvasDrawInterval);
+            if (agcInterval) clearInterval(agcInterval);
+            if (audioCtx) { try { audioCtx.close(); } catch (e) {} }
             teardownHls();
             player.pause();
         });
